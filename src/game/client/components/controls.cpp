@@ -18,6 +18,7 @@
 #include <game/client/components/scoreboard.h>
 #include <game/client/gameclient.h>
 #include <game/collision.h>
+#include <game/mapitems.h>
 
 #include <algorithm>
 
@@ -184,8 +185,115 @@ void CControls::OnMessage(int Msg, void *pRawMsg)
 	}
 }
 
+// TClient: avoid freeze
+bool CControls::IsFreezeAt(vec2 Pos) const
+{
+	const CCollision *pCollision = GameClient()->Collision();
+	const int Index = pCollision->GetPureMapIndex(Pos);
+	// Same tiles that CCharacter::DDRaceTick treats as "in freeze"
+	const int aTiles[] = {
+		pCollision->GetTileIndex(Index),
+		pCollision->GetFrontTileIndex(Index),
+		pCollision->GetSwitchType(Index)};
+	for(const int Tile : aTiles)
+	{
+		if(Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE || Tile == TILE_DEATH)
+			return true;
+	}
+	return false;
+}
+
+// Returns how many ticks the tee survives with `Input` held, or `MaxTicks` if it never reaches freeze
+int CControls::TicksUntilFreeze(const CCharacterCore &Start, const CNetObj_PlayerInput &Input, int MaxTicks) const
+{
+	// Work on a copy detached from the world, so simulating cannot push or hook other tees
+	CCharacterCore Core = Start;
+	Core.SetCoreWorld(nullptr, GameClient()->Collision(), nullptr);
+	Core.m_Input = Input;
+
+	for(int Tick = 0; Tick < MaxTicks; Tick++)
+	{
+		Core.Tick(true);
+		Core.Move();
+		Core.Quantize();
+		if(IsFreezeAt(Core.m_Pos))
+			return Tick;
+	}
+	return MaxTicks;
+}
+
+void CControls::AvoidFreeze(int Dummy, int *pRawHook, int *pRawJump)
+{
+	if(!g_Config.m_TcAvoidFreeze || !GameClient()->Predict())
+		return;
+
+	const CCharacterCore &Start = GameClient()->m_PredictedChar;
+	// Input does nothing while frozen, and when already in freeze there is nothing left to avoid
+	if(Start.m_IsInFreeze || Start.m_FreezeEnd != 0 || Start.m_DeepFrozen || Start.m_Super || Start.m_Invincible)
+		return;
+
+	const int MaxTicks = g_Config.m_TcAvoidFreezeTicks;
+	const CNetObj_PlayerInput Orig = m_aInputData[Dummy];
+
+	int BestTicks = TicksUntilFreeze(Start, Orig, MaxTicks);
+	if(BestTicks >= MaxTicks)
+		return; // current input is safe
+
+	// Try the smallest changes first: change direction, then also release hook, then also release jump
+	const bool HookJump = g_Config.m_TcAvoidFreezeHookJump != 0;
+	const int aHooks[] = {Orig.m_Hook, 0};
+	const int aJumps[] = {Orig.m_Jump, 0};
+	const int NumHooks = HookJump && Orig.m_Hook ? 2 : 1;
+	const int NumJumps = HookJump && Orig.m_Jump ? 2 : 1;
+
+	CNetObj_PlayerInput Best = Orig;
+	for(int Changes = 1; Changes <= 3 && BestTicks < MaxTicks; Changes++)
+	{
+		for(int Direction = -1; Direction <= 1 && BestTicks < MaxTicks; Direction++)
+		{
+			for(int Hook = 0; Hook < NumHooks && BestTicks < MaxTicks; Hook++)
+			{
+				for(int Jump = 0; Jump < NumJumps && BestTicks < MaxTicks; Jump++)
+				{
+					if((Direction != Orig.m_Direction) + Hook + Jump != Changes)
+						continue;
+
+					CNetObj_PlayerInput Candidate = Orig;
+					Candidate.m_Direction = Direction;
+					Candidate.m_Hook = aHooks[Hook];
+					Candidate.m_Jump = aJumps[Jump];
+
+					// Keep the candidate that stays out of freeze the longest, stop at the first fully safe one
+					const int Ticks = TicksUntilFreeze(Start, Candidate, MaxTicks);
+					if(Ticks > BestTicks)
+					{
+						BestTicks = Ticks;
+						Best = Candidate;
+					}
+				}
+			}
+		}
+	}
+
+	m_aInputData[Dummy].m_Direction = Best.m_Direction;
+	if(Best.m_Hook != Orig.m_Hook)
+	{
+		*pRawHook = Orig.m_Hook;
+		m_aInputData[Dummy].m_Hook = Best.m_Hook;
+	}
+	if(Best.m_Jump != Orig.m_Jump)
+	{
+		*pRawJump = Orig.m_Jump;
+		m_aInputData[Dummy].m_Jump = Best.m_Jump;
+	}
+}
+
 int CControls::SnapInput(int *pData)
 {
+	// TClient: avoid freeze only overrides hook and jump for the packet that is sent, -1 means untouched
+	int AvoidRawHook = -1;
+	int AvoidRawJump = -1;
+
 	// update player state
 	if(GameClient()->m_Chat.IsActive())
 		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags = PLAYERFLAG_CHATTING;
@@ -289,6 +397,9 @@ int CControls::SnapInput(int *pData)
 		if(!m_aInputDirectionLeft[g_Config.m_ClDummy] && m_aInputDirectionRight[g_Config.m_ClDummy])
 			m_aInputData[g_Config.m_ClDummy].m_Direction = 1;
 
+		// avoid freeze (needs the final target, direction, hook and jump)
+		AvoidFreeze(g_Config.m_ClDummy, &AvoidRawHook, &AvoidRawJump);
+
 		// dummy copy moves
 		if(g_Config.m_ClDummyCopyMoves)
 		{
@@ -359,11 +470,23 @@ int CControls::SnapInput(int *pData)
 	// copy and return size
 	m_aLastData[g_Config.m_ClDummy] = m_aInputData[g_Config.m_ClDummy];
 
+	// TClient: put the real hook and jump key state back, avoid freeze only changes what is sent
+	const auto RestoreAvoidFreezeInput = [&]() {
+		if(AvoidRawHook != -1)
+			m_aInputData[g_Config.m_ClDummy].m_Hook = AvoidRawHook;
+		if(AvoidRawJump != -1)
+			m_aInputData[g_Config.m_ClDummy].m_Jump = AvoidRawJump;
+	};
+
 	if(!Send)
+	{
+		RestoreAvoidFreezeInput();
 		return 0;
+	}
 
 	m_LastSendTime = time_get();
 	mem_copy(pData, &m_aInputData[g_Config.m_ClDummy], sizeof(m_aInputData[0]));
+	RestoreAvoidFreezeInput();
 	return sizeof(m_aInputData[0]);
 }
 

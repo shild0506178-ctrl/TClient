@@ -566,6 +566,15 @@ void CMenus::RenderSettingsTClientSettings(CUIRect MainView)
 	if(!g_Config.m_ClSubTickAiming)
 		DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_TcFastInputRepredictHook, TCLocalize("Repredict on mid-tick hook direction change (may lag)"), &g_Config.m_TcFastInputRepredictHook, &Column, LineSize);
 
+	Column.HSplitTop(MarginSmall, nullptr, &Column);
+	DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_TcAvoidFreeze, TCLocalize("Avoid freeze (requires prediction)"), &g_Config.m_TcAvoidFreeze, &Column, LineSize);
+	if(g_Config.m_TcAvoidFreeze)
+	{
+		Column.HSplitTop(LineSize, &Button, &Column);
+		DoSliderWithScaledValue(&g_Config.m_TcAvoidFreezeTicks, &g_Config.m_TcAvoidFreezeTicks, &Button, TCLocalize("Look ahead"), 1, 20, 1, &CUi::ms_LinearScrollbarScale, CUi::SCROLLBAR_OPTION_NOCLAMPVALUE, " ticks");
+		DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_TcAvoidFreezeHookJump, TCLocalize("Also release hook and jump"), &g_Config.m_TcAvoidFreezeHookJump, &Column, LineSize);
+	}
+
 	// A little extra spacing because these are multi line
 	Column.HSplitTop(MarginSmall, nullptr, &Column);
 

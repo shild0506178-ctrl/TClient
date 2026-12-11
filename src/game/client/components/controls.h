@@ -12,6 +12,8 @@
 
 #include <game/client/component.h>
 
+class CCharacterCore;
+
 class CControls : public CComponent
 {
 public:
@@ -61,6 +63,17 @@ public:
 	bool CheckNewInput();
 
 private:
+	// TClient: avoid freeze
+	/**
+	 * Looks a few ticks ahead with the current input and, if that would move
+	 * the tee into freeze, changes `m_aInputData[Dummy]` to a safer input.
+	 * If hook or jump were overridden, their original key state is written
+	 * to `pRawHook` / `pRawJump` so the caller can restore it after sending.
+	 */
+	void AvoidFreeze(int Dummy, int *pRawHook, int *pRawJump);
+	int TicksUntilFreeze(const CCharacterCore &Start, const CNetObj_PlayerInput &Input, int MaxTicks) const;
+	bool IsFreezeAt(vec2 Pos) const;
+
 	static void ConKeyInputState(IConsole::IResult *pResult, void *pUserData);
 	static void ConKeyInputCounter(IConsole::IResult *pResult, void *pUserData);
 	static void ConKeyInputSet(IConsole::IResult *pResult, void *pUserData);
